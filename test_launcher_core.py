@@ -809,6 +809,173 @@ class TestRescan(FixtureBase):
         self.assertEqual(stats["total"], 2)
 
 
+
+class TestAdminHint(unittest.TestCase):
+    """ADMIN_HINT — the admin window's always-visible note.
+    Numberless folders cannot be matched automatically, and
+    the way to register them (press the tile's play button,
+    pick the folder once) must be visible without opening
+    the rescan dialog (Posaki, 2026-12-10)."""
+
+    def test_hint_explains_numberless_registration(self):
+        import nukiroku_launcher as app
+        text = app.ADMIN_HINT
+        self.assertIn("フォルダ名に作品番号が無い作品", text)
+        self.assertIn("再生", text)
+        self.assertIn("ボタンを押してフォルダを選ぶと登録", text)
+        self.assertIn("次からはそのまま起動", text)
+
+class TestLastScan(FixtureBase):
+    """last_scan — the rescan counts the admin window keeps
+    showing after the dialog closes (Posaki, 2026-12-10).
+    Display state only: a missing or malformed value must
+    never make the link table unreadable."""
+
+    def test_record_scan_roundtrip(self):
+        os.environ[core.DATA_ENV] = self.p("data")
+        store = core.LinkStore(core.default_data_dir())
+        store.link("RJ123456", self.p("root", "RJ123456 x"))
+        store.record_scan({"unmatched": 243, "archives": 2})
+        store.save()
+        again = core.LinkStore(core.default_data_dir())
+        again.load()
+        self.assertEqual(again.data["last_scan"]["unmatched"], 243)
+        self.assertEqual(again.data["last_scan"]["archives"], 2)
+        self.assertTrue(again.data["last_scan"]["at"])
+        self.assertIsNotNone(again.get("RJ123456"))
+
+    def test_old_file_without_last_scan_loads_as_none(self):
+        data_dir = self.p("data")
+        os.makedirs(data_dir, exist_ok=True)
+        write(os.path.join(data_dir, "links.json"), json_bytes(
+            {"version": 1, "roots": [], "links": {"RJ123456": {"path": "X"}}}))
+        store = core.LinkStore(data_dir)
+        store.load()
+        self.assertIsNone(store.data["last_scan"])
+        self.assertEqual(store.get("RJ123456")["path"], "X")
+        self.assertIsNone(store.recovery_note)
+
+    def test_malformed_last_scan_is_ignored_not_fatal(self):
+        data_dir = self.p("data")
+        os.makedirs(data_dir, exist_ok=True)
+        for bad in ("243", {"unmatched": "many"}, {"unmatched": -1},
+                    {"archives": 1}, ["x"]):
+            write(os.path.join(data_dir, "links.json"), json_bytes(
+                {"version": 1, "roots": [], "last_scan": bad,
+                 "links": {"RJ123456": {"path": "X"}}}))
+            store = core.LinkStore(data_dir)
+            store.load()
+            self.assertIsNone(store.data["last_scan"], repr(bad))
+            self.assertEqual(store.get("RJ123456")["path"], "X")
+            self.assertIsNone(store.recovery_note)
+
+    def test_rescan_records_counts(self):
+        import nukiroku_launcher as app
+        root = self.p("root")
+        write(self.p("root", "RJ111111 Game", "game.exe"), fake_pe(0x8664))
+        write(self.p("root", "Numberless Game", "game.exe"), fake_pe(0x8664))
+        os.environ[core.DATA_ENV] = self.p("data")
+        store = core.LinkStore(core.default_data_dir())
+        store.data["roots"] = [root]
+        app.rescan(store)
+        self.assertEqual(store.data["last_scan"]["unmatched"], 1)
+        again = core.LinkStore(core.default_data_dir())
+        again.load()
+        self.assertEqual(again.data["last_scan"]["unmatched"], 1)
+
+
+class TestStatusAndNextStep(FixtureBase):
+    """status_text / next_step — the admin window's
+    always-visible state and single emphasised button.
+    Before any rescan the numberless count is unknown and
+    must say so, never guess (first-time review)."""
+
+    def make_store(self, roots=(), links=0, last_scan=None):
+        store = core.LinkStore(self.p("data"))
+        store.data["roots"] = list(roots)
+        for i in range(links):
+            store.link("RJ%06d" % (100000 + i), self.p("root", "x"))
+        store.data["last_scan"] = last_scan
+        return store
+
+    def test_status_counts_and_hint(self):
+        import nukiroku_launcher as app
+        store = self.make_store(
+            roots=["/r"], links=3,
+            last_scan={"unmatched": 243, "archives": 0, "at": "2026-12-10 21:00"})
+        text = app.status_text(store)
+        self.assertIn("すぐ起動できる作品：3件", text)
+        self.assertIn("番号が無いフォルダ：243件", text)
+        self.assertIn("再生", text)
+        self.assertIn("ボタンを押してフォルダを選ぶと登録", text)
+
+    def test_status_without_numberless_omits_hint(self):
+        import nukiroku_launcher as app
+        store = self.make_store(
+            roots=["/r"], links=3,
+            last_scan={"unmatched": 0, "archives": 0, "at": "2026-12-10 21:00"})
+        text = app.status_text(store)
+        self.assertIn("番号が無いフォルダ：0件", text)
+        self.assertNotIn("フォルダを選ぶと登録", text)
+
+    def test_status_before_first_rescan_says_unknown(self):
+        import nukiroku_launcher as app
+        store = self.make_store(roots=["/r"], links=0)
+        text = app.status_text(store)
+        self.assertIn("すぐ起動できる作品：0件", text)
+        self.assertIn("「再読み込み」を押すと分かります", text)
+        self.assertNotIn("番号が無いフォルダ：", text)
+
+    def test_next_step_transitions(self):
+        import nukiroku_launcher as app
+        empty = self.make_store()
+        self.assertEqual(app.next_step(empty)[0], "add")
+        rooted = self.make_store(roots=["/r"])
+        self.assertEqual(app.next_step(rooted)[0], "rescan")
+        scanned = self.make_store(
+            roots=["/r"],
+            last_scan={"unmatched": 1, "archives": 0, "at": "2026-12-10 21:00"})
+        self.assertEqual(app.next_step(scanned)[0], "site")
+        # A root added after the last rescan sends the user
+        # back to 再読み込み so the counts cover it.
+        self.assertEqual(app.next_step(scanned, scan_dirty=True)[0], "rescan")
+        for store in (empty, rooted, scanned):
+            self.assertTrue(app.next_step(store)[1])
+
+
+class TestRemoveRegistration(unittest.TestCase):
+    """remove_registration — the in-app 連携を解除する.
+    Never raises; failure is reported, not fatal."""
+
+    def test_success(self):
+        import nukiroku_launcher as app
+        called = []
+        ok, err = app.remove_registration(delete=lambda: called.append(1))
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(called, [1])
+
+    def test_failure_is_reported(self):
+        import nukiroku_launcher as app
+
+        def boom():
+            raise OSError("denied")
+
+        ok, err = app.remove_registration(delete=boom)
+        self.assertFalse(ok)
+        self.assertIn("denied", err)
+
+    def test_no_winreg_is_reported(self):
+        import nukiroku_launcher as app
+
+        def no_winreg():
+            raise ImportError("winreg")
+
+        ok, err = app.remove_registration(delete=no_winreg)
+        self.assertFalse(ok)
+        self.assertIn("Windows", err)
+
+
 class TestRescanMessage(unittest.TestCase):
     """rescan_message() — the 再読み込み完了 dialog text. It
     must state results and next actions in plain words, and

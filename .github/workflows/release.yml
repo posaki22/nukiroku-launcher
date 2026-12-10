@@ -67,4 +67,26 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          gh release create "${{ github.ref_name }}" dist/NukirokuLauncher.exe SHA256SUMS.txt --title "NukirokuLauncher ${{ github.ref_name }}" --generate-notes
+          # Fixed guidance first (download / first-run warning /
+          # update), generated notes appended after it. First-time
+          # users land on the release page from search or shares
+          # without reading the README (review, 2026-12-10).
+          $notes = @'
+          ## ダウンロード
+
+          ダウンロードするのは `NukirokuLauncher.exe` だけです。ダウンロードして実行してください。`SHA256SUMS.txt` は改ざん確認用のファイルで、通常は不要です。
+
+          ## 初回起動時の警告
+
+          コード署名を行っていないため、初回だけ Windows SmartScreen の警告が出ることがあります。出た場合は「詳細情報」→「実行」を選んでください。
+
+          インストーラではありません。消したり移動したりしない場所に置いてください。移動した場合は、移動先の exe を開いて「再登録する」を押してください。
+
+          ## 更新方法
+
+          新しい `NukirokuLauncher.exe` を、古い exe と同じ場所へ上書きしてください。対応付けはそのまま残ります。別の場所に置いた場合は、新しい exe を開いて「再登録する」を押してください。
+
+          導入手順の詳細は README を見てください。
+          '@
+          $notes | Out-File -Encoding utf8 release-notes.md
+          gh release create "${{ github.ref_name }}" dist/NukirokuLauncher.exe SHA256SUMS.txt --title "NukirokuLauncher ${{ github.ref_name }}" --notes-file release-notes.md --generate-notes

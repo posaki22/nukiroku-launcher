@@ -82,6 +82,7 @@ def rescan(store):
     for wid, entry in store.data["links"].items():
         if wid in dup_ids and not os.path.isdir(entry.get("path") or ""):
             stats["unresolved"].append((wid, entry.get("path")))
+    store.record_scan(stats)
     store.save()
     stats["total"] = len(store.data["links"])
     return stats
@@ -98,6 +99,62 @@ def _id_list(ids, limit=5):
         text += "、ほか%d件" % rest
     return text
 
+
+
+# 常時表示の状態と案内（管理ウィンドウ）。番号なしフォルダの
+# 件数と登録方法は再読み込みダイアログにしか無く、閉じた利用者が
+# 「残りは使えない」と思い込んだ（ポサキ指摘 2026-12-10）。
+# 件数（最後の再読み込み時点）と登録方法を管理ウィンドウに
+# 常時出し、次に押すボタンを1つだけ強調する。
+ADMIN_HINT = (
+    "フォルダ名に作品番号が無い作品は、サイトのタイルの再生"
+    "ボタンを押してフォルダを選ぶと登録でき、次からはそのまま"
+    "起動できます。")
+
+# 「サイトを開く」の行き先。PC連携は実験サイトのみ
+# （本番には入れない、ポサキ明言 2026-12-10）。
+SITE_URL = "https://dlsite-tier-list-launcher.pages.dev/used"
+
+PARENT_FOLDER_NOTE = (
+    "作品フォルダが入っている親フォルダを選んでください。"
+    "例：D:\\同人ゲーム の中に各作品のフォルダがある場合は、"
+    "D:\\同人ゲーム を選びます。")
+
+CLOSE_NOTE = "この管理画面を閉じても、サイトの再生ボタンから起動できます。"
+
+
+def status_text(store):
+    """Always-visible status for the admin window: how many
+    works launch right away, how many folders still have no
+    work number (as of the last rescan), and how those get
+    registered. Before any rescan the numberless count is
+    unknown and says so instead of guessing."""
+    lines = ["すぐ起動できる作品：%d件" % len(store.data["links"])]
+    last = store.data.get("last_scan")
+    if last is not None:
+        lines.append("番号が無いフォルダ：%d件（最後の再読み込み時点）"
+                     % last["unmatched"])
+        if last["unmatched"]:
+            lines.append(ADMIN_HINT)
+    elif store.data["roots"]:
+        lines.append("番号が無いフォルダの数は、「再読み込み」を"
+                     "押すと分かります。")
+    return "\n".join(lines)
+
+
+def next_step(store, scan_dirty=False):
+    """Which button the admin window should emphasise, and the
+    one-line guidance above it: (button_key, text) with
+    button_key in "add" / "rescan" / "site". scan_dirty means
+    a root was added or removed since the last rescan, so the
+    counts on screen no longer cover the registered folders."""
+    if not store.data["roots"]:
+        return ("add", "次は「フォルダを追加」で、作品が入っている"
+                       "親フォルダを登録してください。")
+    if scan_dirty or store.data.get("last_scan") is None:
+        return ("rescan", "次は「再読み込み」を押してください。")
+    return ("site", "次はサイトで再生ボタンを表示して、タイルの"
+                    "再生ボタンを押してください。")
 
 def rescan_message(stats):
     """The 再読み込み完了 dialog text: what happened, in plain
@@ -251,6 +308,46 @@ def write_registration(exe_path):
                               REG_KEY_PATH + r"\shell\open\command") as key:
             winreg.SetValueEx(key, None, 0, winreg.REG_SZ,
                               core.protocol_open_command(exe_path))
+    except OSError as exc:
+        return False, str(exc)
+    return True, None
+
+
+def _delete_key_tree(winreg, key_path):
+    """Delete an HKCU key and everything under it. Missing
+    keys are fine (already unregistered)."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            while True:
+                try:
+                    sub = winreg.EnumKey(key, 0)
+                except OSError:
+                    break
+                _delete_key_tree(winreg, key_path + "\\" + sub)
+    except OSError:
+        return
+    try:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key_path)
+    except OSError:
+        pass
+
+
+def remove_registration(delete=None):
+    """Undo the nukiroku:// registration — the in-app
+    replacement for unregister_protocol.bat, which is not in
+    the distributed assets (first-time review, 2026-12-10).
+    Returns (True, None) or (False, reason); never raises.
+    Note the admin window re-registers on open
+    (ensure_registration), so a full stop also needs the exe
+    itself deleted; the confirm dialog says so."""
+    if delete is None:
+        def delete():
+            import winreg
+            _delete_key_tree(winreg, REG_KEY_PATH)
+    try:
+        delete()
+    except ImportError:
+        return False, "この環境ではレジストリを扱えません（Windows 専用の処理です）"
     except OSError as exc:
         return False, str(exc)
     return True, None
@@ -619,6 +716,7 @@ def pick_launch_gui(parent, work_id, candidates, entry):
 
 def admin_window(store):
     import tkinter as tk
+    import webbrowser
     from tkinter import filedialog, messagebox
 
     # Registration care happens here — when the admin window
@@ -628,7 +726,7 @@ def admin_window(store):
 
     root = tk.Tk()
     root.title("ヌキロク PC連携（実験）")
-    root.geometry("640x480")
+    root.geometry("640x560")
     if store.recovery_note:
         messagebox.showwarning("ヌキロク PC連携", store.recovery_note, parent=root)
 
@@ -655,16 +753,50 @@ def admin_window(store):
                 % (err or "理由の分からないエラーです"), parent=root)
         refresh_registration()
 
+    def unregister():
+        if not messagebox.askyesno(
+                "ヌキロク PC連携",
+                "サイトの再生ボタンとの連携を解除しますか？\n"
+                "解除すると、再生ボタンを押しても作品は起動しなくなります。\n"
+                "なお、次にこの管理画面を開くと自動で再び設定されます。"
+                "完全にやめる場合は、解除後にこのアプリ（exe）を"
+                "削除してください。", parent=root):
+            return
+        ok, err = remove_registration()
+        if not ok:
+            messagebox.showerror(
+                "ヌキロク PC連携",
+                "連携の解除に失敗しました。\n%s"
+                % (err or "理由の分からないエラーです"), parent=root)
+        refresh_registration()
+
     tk.Button(reg_frame, text="再登録する",
               command=reregister).pack(side="right")
+    tk.Button(reg_frame, text="連携を解除する",
+              command=unregister).pack(side="right", padx=(0, 4))
+
+    # Always-visible status + next-step guidance. The counts
+    # and the numberless-folder explanation used to live only
+    # in the rescan dialog; once it closed, users could not
+    # tell what state they were in or what to press next
+    # (first-time review, 2026-12-10).
+    status_var = tk.StringVar(value=status_text(store))
+    tk.Label(root, textvariable=status_var, anchor="w", justify="left",
+             wraplength=610).pack(fill="x", padx=8, pady=(8, 0))
+    guide_var = tk.StringVar(value="")
+    tk.Label(root, textvariable=guide_var, anchor="w", justify="left",
+             wraplength=610).pack(fill="x", padx=8, pady=(4, 0))
 
     tk.Label(root, text="作品の保存先フォルダ").pack(anchor="w", padx=8, pady=(8, 0))
+    tk.Label(root, text=PARENT_FOLDER_NOTE, anchor="w", justify="left",
+             wraplength=610).pack(fill="x", padx=8)
     roots_box = tk.Listbox(root, height=4)
     roots_box.pack(fill="x", padx=8)
     for r in store.data["roots"]:
         roots_box.insert("end", r)
 
     link_ids = []  # work ids in links_box row order
+    scan_dirty = {"value": False}  # roots changed since last rescan
 
     def refresh_links():
         links_box.delete(0, "end")
@@ -681,12 +813,28 @@ def admin_window(store):
             return None
         return link_ids[sel[0]]
 
+    step_buttons = {}
+
+    def refresh_status():
+        status_var.set(status_text(store))
+        key, text = next_step(store, scan_dirty["value"])
+        guide_var.set(text)
+        for name, btn in step_buttons.items():
+            if name == key:
+                btn.configure(font=("TkDefaultFont", 10, "bold"),
+                              borderwidth=3)
+            else:
+                btn.configure(font=("TkDefaultFont", 10),
+                              borderwidth=1)
+
     def add_root():
         folder = filedialog.askdirectory(title="保存先フォルダを選択")
         if folder and folder not in store.data["roots"]:
             store.data["roots"].append(folder)
             roots_box.insert("end", folder)
             store.save()
+            scan_dirty["value"] = True
+            refresh_status()
 
     def remove_root():
         sel = roots_box.curselection()
@@ -696,22 +844,37 @@ def admin_window(store):
         store.data["roots"].remove(value)
         roots_box.delete(sel[0])
         store.save()
+        scan_dirty["value"] = True
+        refresh_status()
 
     def do_rescan():
         stats = rescan(store)
+        scan_dirty["value"] = False
         refresh_links()
+        refresh_status()
         messagebox.showinfo("再読み込み完了", rescan_message(stats))
+
+    def open_site():
+        webbrowser.open(SITE_URL)
 
     btns = tk.Frame(root)
     btns.pack(fill="x", padx=8, pady=4)
-    tk.Button(btns, text="フォルダを追加", command=add_root).pack(side="left")
+    step_buttons["add"] = tk.Button(btns, text="フォルダを追加",
+                                    command=add_root)
+    step_buttons["add"].pack(side="left")
     tk.Button(btns, text="選んだフォルダを外す", command=remove_root).pack(side="left", padx=4)
-    tk.Button(btns, text="再読み込み", command=do_rescan).pack(side="left")
+    step_buttons["rescan"] = tk.Button(btns, text="再読み込み",
+                                       command=do_rescan)
+    step_buttons["rescan"].pack(side="left")
+    step_buttons["site"] = tk.Button(btns, text="サイトを開く",
+                                     command=open_site)
+    step_buttons["site"].pack(side="left", padx=4)
 
     tk.Label(root, text="対応付け済みの作品").pack(anchor="w", padx=8, pady=(8, 0))
     links_box = tk.Listbox(root, height=10)
     links_box.pack(fill="both", expand=True, padx=8)
     refresh_links()
+    refresh_status()
 
     def remove_link():
         wid = selected_work()
@@ -720,6 +883,7 @@ def admin_window(store):
         store.unlink(wid)
         store.save()
         refresh_links()
+        refresh_status()
 
     def relink_folder():
         wid = selected_work()
@@ -785,8 +949,9 @@ def admin_window(store):
               command=change_launch).pack(side="left", padx=4)
     tk.Button(link_btns, text="自動選択に戻す",
               command=auto_launch).pack(side="left")
+    tk.Label(root, text=CLOSE_NOTE, anchor="w", justify="left",
+             wraplength=610).pack(fill="x", padx=8, pady=(0, 8))
     root.mainloop()
-
 
 # ---------------------------------------------------------------- main
 
@@ -834,7 +999,7 @@ def main(argv):
             messagebox.showinfo(
                 "ヌキロク PC連携（実験）",
                 "このあと管理画面が開きます。\n"
-                "まず「フォルダを追加」で、作品を保存しているフォルダを"
+                "まず「フォルダを追加」で、作品が入っている親フォルダを"
                 "登録してください（複数登録できます）。\n"
                 "フォルダ名に作品番号（RJ123456 のような番号）が入っている"
                 "作品は、自動で登録されます。\n"

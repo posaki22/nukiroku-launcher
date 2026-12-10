@@ -241,12 +241,19 @@ def default_data_dir(env=None):
 class LinkStore:
     """links.json: {"version":1, "roots":[...],
     "links": {RJ…: {"path": folder, "launch": exe-or-absent,
-    "added": iso-date}}}"""
+    "added": iso-date}},
+    "last_scan": {"unmatched": n, "archives": n, "at": stamp}
+    or absent}. last_scan is the most recent rescan's counts,
+    kept so the admin window can always show how many folders
+    still have no work number — the rescan dialog alone left
+    users thinking those works were unusable once it closed
+    (Posaki, 2026-12-10)."""
 
     def __init__(self, data_dir):
         self.data_dir = data_dir
         self.file = os.path.join(data_dir, "links.json")
-        self.data = {"version": 1, "roots": [], "links": {}}
+        self.data = {"version": 1, "roots": [], "links": {},
+                     "last_scan": None}
         # Set by load() when links.json itself could not be read:
         # a human-readable note saying the table came from a
         # backup, or had to start empty. The shell surfaces it so
@@ -261,7 +268,26 @@ class LinkStore:
         links = raw.get("links") or {}
         if not isinstance(roots, list) or not isinstance(links, dict):
             raise ValueError("links file has an unexpected shape")
-        return list(roots), dict(links)
+        return list(roots), dict(links), LinkStore._parse_last_scan(
+            raw.get("last_scan"))
+
+    @staticmethod
+    def _parse_last_scan(value):
+        """A stored last_scan, or None when absent or malformed.
+        A bad value must never make the whole table unreadable:
+        the counts are display state, not link data."""
+        if not isinstance(value, dict):
+            return None
+        try:
+            unmatched = int(value["unmatched"])
+            archives = int(value.get("archives") or 0)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if unmatched < 0 or archives < 0:
+            return None
+        at = value.get("at")
+        return {"unmatched": unmatched, "archives": archives,
+                "at": at if isinstance(at, str) else ""}
 
     def _read_file(self, path):
         with open(path, "r", encoding="utf-8") as fh:
@@ -288,17 +314,19 @@ class LinkStore:
         recovery is reported through self.recovery_note."""
         if os.path.isfile(self.file):
             try:
-                roots, links = self._read_file(self.file)
+                roots, links, last = self._read_file(self.file)
                 self.data["roots"], self.data["links"] = roots, links
+                self.data["last_scan"] = last
                 return self.data
             except (OSError, ValueError):
                 pass  # damaged: try the backups below
             for cand in self._backup_files():
                 try:
-                    roots, links = self._read_file(cand)
+                    roots, links, last = self._read_file(cand)
                 except (OSError, ValueError):
                     continue  # this backup is damaged too; older one
                 self.data["roots"], self.data["links"] = roots, links
+                self.data["last_scan"] = last
                 try:
                     shutil.copy2(cand, self.file)
                 except OSError:
@@ -326,6 +354,16 @@ class LinkStore:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(self.data, fh, ensure_ascii=False, indent=1, sort_keys=True)
         os.replace(tmp, self.file)
+
+    def record_scan(self, stats):
+        """Remember a rescan's counts for the admin window's
+        always-visible status. Display state only: it never
+        influences linking or launching."""
+        self.data["last_scan"] = {
+            "unmatched": int(stats.get("unmatched") or 0),
+            "archives": int(stats.get("archives") or 0),
+            "at": time.strftime("%Y-%m-%d %H:%M"),
+        }
 
     def _backup(self, keep=5):
         bdir = os.path.join(self.data_dir, "backups", time.strftime("%Y%m%d_%H%M%S"))
