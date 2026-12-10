@@ -45,6 +45,7 @@
 - **ハッシュ照合**：ダウンロードしたファイルの SHA-256 が、リリースに添付の `SHA256SUMS.txt` の値と一致するか確認できます。
   - PowerShell の場合：ダウンロードしたフォルダでアドレスバーに `powershell` と打って Enter し、`Get-FileHash .\NukirokuLauncher.exe -Algorithm SHA256` を実行して、表示された Hash を見比べます。
   - コマンドプロンプトの場合：`certutil -hashfile NukirokuLauncher.exe SHA256` を実行し、表示された値と見比べます。
+- **ウイルス検査**：v0.1.0-rc1 の exe を [VirusTotal で検査した結果](https://www.virustotal.com/gui/file/33b0a9d0f7ff0b72403ebcb10618d771234dcf0df1b7c28a19315e04f9215474)は、67社のうち2社（DeepInstinct、SecureAge）が検出、Microsoft、Kaspersky、Avast、ESET など残り65社は問題なしでした。PyInstaller で作成した exe では、こうした少数の誤検知が出ることがあります。気になる場合は、ソースコードから自分でビルドしたものを使ってください。
 - **ソースコード**：このリポジトリで全て公開しています。リリースの exe は、版タグから GitHub Actions で自動ビルドしたものです。自分でビルドすることもできます（後述）。
 
 ## 仕組み
